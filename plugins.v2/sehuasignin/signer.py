@@ -14,6 +14,8 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .replier import SehuaForumReply
+
 # Discuz 安全提问编号与说明，登录时按编号提交
 QUESTION_CHOICES: List[Dict[str, str]] = [
     {"title": "不设置（留空）", "value": "0"},
@@ -26,8 +28,36 @@ QUESTION_CHOICES: List[Dict[str, str]] = [
     {"title": "7-驾驶执照最后四位数字", "value": "7"},
 ]
 
-# 站点年龄确认页的进入按钮文案
-AGE_GATE_TEXTS = ("请点此进入", "please click here", "点击进入")
+# 站点中转页的确认按钮文案；站点在年龄确认页与「确认访问」中转页之间切换过，
+# 两套文案都需要尝试
+GATE_TEXTS = (
+    "确认访问",
+    "继续访问",
+    "Continue",
+    "请点此进入",
+    "点击进入",
+    "please click here",
+    "我同意",
+)
+
+
+def _looks_like_forum(content: str) -> bool:
+    """判断页面是否已经进入论坛正文。
+
+    中转页只有确认按钮，不含论坛结构；进入论坛后会出现 formhash、
+    登录入口或版块链接。
+
+    :param content: 页面 HTML
+    :return: 已进入论坛返回 True
+    """
+    markers = (
+        'name="formhash"',
+        "member.php?mod=logging",
+        "forum.php?mod=forumdisplay",
+        "discuz",
+        "快速回复",
+    )
+    return any(marker in content for marker in markers)
 
 
 class SehuaSignError(Exception):
@@ -331,6 +361,7 @@ class SehuaSigner:
         timeout: int = 60,
         log: Optional[Callable[[str], None]] = None,
         on_driver: Optional[Callable[[Any], None]] = None,
+        reply_options: Optional[Dict[str, Any]] = None,
     ) -> None:
         """初始化签到执行器。
 
@@ -346,6 +377,7 @@ class SehuaSigner:
         :param timeout: 页面与请求超时秒数
         :param log: 日志输出回调
         :param on_driver: 浏览器启动后回调，用于回报新增的 driver 进程 PID
+        :param reply_options: 随机回帖配置；为 None 或数量为 0 时不回帖
         """
         self.site_url = (site_url or "").strip().rstrip("/")
         self.username = (username or "").strip()
@@ -359,6 +391,10 @@ class SehuaSigner:
         self.timeout = max(20, int(timeout or 60))
         self._log = log
         self._on_driver = on_driver
+        self.reply_options = reply_options or {}
+        # 本次执行产生的回帖明细，供插件记录去重与展示
+        self.reply_records: List[Dict[str, Any]] = []
+        self.reply_message: str = ""
 
     def _log_info(self, message: str) -> None:
         """输出流程日志。
@@ -400,7 +436,14 @@ class SehuaSigner:
 
             self._pass_age_gate(page)
             self._login(page)
-            return self._sign(page)
+            success, message = self._sign(page)
+            # 先落一条结论日志，回帖耗时较长时也能及时判断签到是否成功
+            self._log_info(f"签到{'成功' if success else '失败'}：{message}")
+            # 登录已成功，签到结论不受回帖影响；回帖失败只并入结果说明
+            reply_summary = self._reply_if_enabled(page)
+            if reply_summary:
+                message = f"{message}；{reply_summary}"
+            return success, message
         except SehuaSignError as error:
             return False, str(error)
         except Exception as error:  # noqa: BLE001 - 网络与浏览器异常统一转为可见结果
@@ -412,24 +455,92 @@ class SehuaSigner:
                 except Exception:  # noqa: BLE001 - 关闭失败不影响签到结论
                     pass
 
+    def _reply_if_enabled(self, page: Any) -> str:
+        """按配置在已登录会话中执行随机回帖。
+
+        :param page: 已登录的浏览器页面对象
+        :return: 回帖结果说明；未启用时返回空字符串
+        """
+        options = self.reply_options or {}
+        count = int(options.get("count") or 0)
+        if count <= 0:
+            return ""
+        try:
+            reply = SehuaForumReply(
+                site_url=self.site_url,
+                page=page,
+                log=self._log_info,
+                templates=options.get("templates"),
+                exclude_tids=options.get("exclude_tids") or set(),
+                count=count,
+                board_ids=options.get("board_ids") or [],
+                interval_min=int(options.get("interval_min") or 30),
+                interval_max=int(options.get("interval_max") or 90),
+                max_boards=int(options.get("max_boards") or 6),
+                timeout=self.timeout,
+            )
+            summary, records = reply.run()
+            self.reply_records = records
+            self.reply_message = summary
+            return summary
+        except Exception as error:  # noqa: BLE001 - 回帖异常不得影响签到结论
+            self.reply_message = f"回帖异常：{type(error).__name__}: {error}"
+            return self.reply_message
+
     def _pass_age_gate(self, page: Any) -> None:
-        """打开站点首页并通过年龄确认页。
+        """打开站点首页并通过年龄确认页或「确认访问」中转页。
+
+        站点在两种拦截页之间切换过：早期是年龄确认页（「请点此进入」），
+        现在改为「确认访问 / Continue」中转页。这里统一按「点击候选按钮直到
+        出现论坛结构」处理，最多尝试若干轮，避免文案变动再次导致登录失败。
 
         :param page: 浏览器页面对象
         """
-        page.goto(self.site_url + "/", wait_until="domcontentloaded", timeout=self.timeout * 1000)
+        page.goto(
+            self.site_url + "/",
+            wait_until="domcontentloaded",
+            timeout=self.timeout * 1000,
+        )
         time.sleep(5)
-        for text in AGE_GATE_TEXTS:
-            try:
-                target = page.get_by_text(text, exact=False).first
-                if target and target.count() > 0:
-                    target.click(timeout=8000)
-                    time.sleep(4)
-                    self._log_info("已通过站点年龄确认页")
+
+        for round_index in range(1, 4):
+            if _looks_like_forum(page.content()):
+                if round_index > 1:
+                    self._log_info("已通过站点中转页")
+                else:
+                    self._log_info("未出现拦截页，继续执行")
+                return
+            clicked = False
+            for text in GATE_TEXTS:
+                try:
+                    target = page.get_by_text(text, exact=False).first
+                    if target and target.count() > 0:
+                        target.click(timeout=8000)
+                        clicked = True
+                        self._log_info(f"第 {round_index} 轮点击「{text}」")
+                        break
+                except Exception:  # noqa: BLE001 - 文案不存在时继续尝试下一个
+                    continue
+            if not clicked:
+                # 找不到按钮时再等等，可能是挑战脚本尚未渲染完成
+                time.sleep(3)
+                if _looks_like_forum(page.content()):
+                    self._log_info("未出现拦截页，继续执行")
                     return
-            except Exception:  # noqa: BLE001 - 未出现年龄门属于正常情况
+                self._log_info(f"第 {round_index} 轮未找到可点击的确认按钮")
                 continue
-        self._log_info("未出现年龄确认页，继续执行")
+            time.sleep(5)
+
+        if not _looks_like_forum(page.content()):
+            body = ""
+            try:
+                body = page.inner_text("body")[:120].replace("\n", " ")
+            except Exception:  # noqa: BLE001 - 取不到正文不影响报错
+                body = ""
+            raise SehuaSignError(
+                "站点拦截页未通过（可能是 Cloudflare 挑战），"
+                f"页面内容：{body or '空'}"
+            )
 
     def _login(self, page: Any) -> None:
         """使用账号密码与安全提问登录站点。

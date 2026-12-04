@@ -5,15 +5,16 @@
 """
 
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
 from apscheduler.triggers.cron import CronTrigger
 
+from app.core.event import Event, eventmanager
 from app.log import logger
 from app.plugins import _PluginBase
-from app.schemas.types import MessageType
+from app.schemas.types import EventType, MessageType
 
 from .signer import QUESTION_CHOICES, SehuaSigner, scan_driver_pids, terminate_pids
 
@@ -27,13 +28,13 @@ class SehuaSignIn(_PluginBase):
     # 插件名称
     plugin_name = "98堂自动签到"
     # 插件描述
-    plugin_desc = "色花堂/98堂 Discuz 论坛每日自动签到。"
+    plugin_desc = "色花堂/98堂 Discuz 论坛每日自动签到，可选随机回帖维持账号活跃。"
     # 插件图标
     plugin_icon = "world.png"
     # 插件版本
-    plugin_version = "2.1.0"
+    plugin_version = "2.2.0"
     # 插件作者
-    plugin_author = "local"
+    plugin_author = "cyh303"
     # 插件配置项ID前缀
     plugin_config_prefix = "sehuasignin_"
     # 加载顺序
@@ -55,6 +56,15 @@ class SehuaSignIn(_PluginBase):
     _captcha_retry: int = 12
     _headless: bool = True
     _timeout: int = 60
+
+    # 随机回帖配置
+    _reply_enabled: bool = False
+    _reply_count: int = 5
+    _reply_templates: str = ""
+    _reply_boards: str = ""
+    _reply_interval_min: int = 30
+    _reply_interval_max: int = 90
+    _reply_dedup_days: int = 30
 
     # 运行状态
     _running: bool = False
@@ -83,6 +93,13 @@ class SehuaSignIn(_PluginBase):
         self._captcha_retry = 12
         self._headless = True
         self._timeout = 60
+        self._reply_enabled = False
+        self._reply_count = 5
+        self._reply_templates = ""
+        self._reply_boards = ""
+        self._reply_interval_min = 30
+        self._reply_interval_max = 90
+        self._reply_dedup_days = 30
 
         if config:
             self._enabled = bool(config.get("enabled"))
@@ -98,6 +115,20 @@ class SehuaSignIn(_PluginBase):
             self._captcha_retry = max(6, int(config.get("captcha_retry") or 12))
             self._headless = bool(config.get("headless", True))
             self._timeout = int(config.get("timeout") or 60)
+            self._reply_enabled = bool(config.get("reply_enabled"))
+            self._reply_count = max(1, min(20, int(config.get("reply_count") or 5)))
+            self._reply_templates = str(config.get("reply_templates") or "")
+            self._reply_boards = str(config.get("reply_boards") or "")
+            self._reply_interval_min = max(
+                20, int(config.get("reply_interval_min") or 30)
+            )
+            self._reply_interval_max = max(
+                self._reply_interval_min,
+                int(config.get("reply_interval_max") or 90),
+            )
+            self._reply_dedup_days = max(
+                1, min(365, int(config.get("reply_dedup_days") or 30))
+            )
 
         # 清理论坛浏览功能遗留的数据
         for key in _LEGACY_DATA_KEYS:
@@ -154,6 +185,27 @@ class SehuaSignIn(_PluginBase):
                 "description": "手动触发一次签到流程，返回执行结果。",
             }
         ]
+
+    @eventmanager.register(EventType.PluginAction)
+    def handle_plugin_action(self, event: Event) -> None:
+        """响应远程命令 `/sehua_signin`。
+
+        `get_command()` 只是把命令展示给前端；真正执行需要注册 PluginAction
+        事件处理器。此前只声明未注册，导致点命令无任何反应。
+
+        :param event: 事件对象
+        """
+        if not event or not event.event_data:
+            return
+        if event.event_data.get("action") != "sehua_signin":
+            return
+        if not self._enabled:
+            logger.warning("【98堂签到】插件未启用，忽略命令")
+            return
+        logger.info("【98堂签到】收到命令，立即执行一次")
+        threading.Thread(
+            target=self.signin, name="SehuaSignInCommand", daemon=True
+        ).start()
 
     @staticmethod
     def _envelope(success: bool, message: str, data: Any = None) -> Dict[str, Any]:
@@ -457,6 +509,152 @@ class SehuaSignIn(_PluginBase):
                             }
                         ],
                     },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
+                                        "component": "VDivider",
+                                        "props": {"class": "my-3"},
+                                    },
+                                    {
+                                        "component": "VAlert",
+                                        "props": {
+                                            "type": "info",
+                                            "variant": "tonal",
+                                            "title": "随机回帖（默认关闭）",
+                                            "text": "签到完成后，随机挑选若干帖子各回复一次。"
+                                            "「每日回帖总量」是当天累计上限，"
+                                            "重复触发签到不会超过该数量。"
+                                            "自动回帖属于站点反垃圾规则重点监控的行为，"
+                                            "请自行评估账号风险：建议保持较小数量与较长间隔，"
+                                            "并填写符合板块主题的回复内容。",
+                                        },
+                                    },
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "reply_enabled",
+                                            "label": "启用随机回帖",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "reply_count",
+                                            "label": "每日回帖总量",
+                                            "type": "number",
+                                            "hint": "1-20，建议 3-5。按天累计封顶："
+                                            "当天已回复够数量后，再触发签到也不会继续发帖",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "reply_interval_min",
+                                            "label": "最短间隔（秒）",
+                                            "type": "number",
+                                            "hint": "两次回复之间的最短等待秒数",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "reply_interval_max",
+                                            "label": "最长间隔（秒）",
+                                            "type": "number",
+                                            "hint": "实际等待时间在最短与最长之间随机",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "reply_templates",
+                                            "label": "回复内容模板（每行一条）",
+                                            "rows": 4,
+                                            "placeholder": "感谢分享，支持一下。\n多谢楼主，辛苦了。",
+                                            "hint": "留空使用内置默认模板；每次从列表中随机选取一条提交",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextarea",
+                                        "props": {
+                                            "model": "reply_boards",
+                                            "label": "限定板块 fid（每行一个）",
+                                            "rows": 4,
+                                            "placeholder": "留空表示自动从论坛首页选板块",
+                                            "hint": "填写后只在指定板块内抽选帖子",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 3},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "reply_dedup_days",
+                                            "label": "去重天数",
+                                            "type": "number",
+                                            "hint": "同一帖子在此天数内不重复回复",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {
@@ -473,6 +671,13 @@ class SehuaSignIn(_PluginBase):
             "proxy": "",
             "captcha_retry": 12,
             "timeout": 60,
+            "reply_enabled": False,
+            "reply_count": 5,
+            "reply_templates": "",
+            "reply_boards": "",
+            "reply_interval_min": 30,
+            "reply_interval_max": 90,
+            "reply_dedup_days": 30,
         }
 
     def get_page(self) -> Optional[List[dict]]:
@@ -508,7 +713,7 @@ class SehuaSignIn(_PluginBase):
             }
             for item in history[:10]
         ]
-        return [
+        blocks: List[dict] = [
             {
                 "component": "VAlert",
                 "props": {
@@ -531,10 +736,181 @@ class SehuaSignIn(_PluginBase):
                 ],
             },
         ]
+        blocks.extend(self._reply_page_blocks())
+        return blocks
+
+    def _reply_page_blocks(self) -> List[dict]:
+        """构造回帖记录页面片段。
+
+        :return: 页面配置列表；未启用回帖时返回空列表
+        """
+        if not self._reply_enabled:
+            return []
+        try:
+            reply_history = list(self.get_data("reply_history") or [])
+        except Exception:  # noqa: BLE001 - 读取失败时仅隐藏列表
+            reply_history = []
+        today = datetime.now(pytz.timezone("Asia/Shanghai")).strftime("%Y-%m-%d")
+        today_items = [item for item in reply_history if item.get("date") == today]
+        today_success = sum(1 for item in today_items if item.get("success"))
+        rows = [
+            {
+                "component": "VListItem",
+                "props": {
+                    "title": f"{'成功' if item.get('success') else '失败'}　{item.get('title', '')}",
+                    "subtitle": f"{item.get('time', '')}　{item.get('reply', '')}"
+                    f"{'　' + item.get('message', '') if not item.get('success') else ''}",
+                },
+            }
+            for item in reply_history[:10]
+        ]
+        return [
+            {
+                "component": "VAlert",
+                "props": {
+                    "class": "mt-3",
+                    "type": "info",
+                    "variant": "tonal",
+                    "title": f"随机回帖：今日 {today_success}/{len(today_items)} 成功",
+                    "text": f"每日上限 {self._reply_count} 个，间隔 "
+                    f"{self._reply_interval_min}-{self._reply_interval_max} 秒，"
+                    f"同一帖子 {self._reply_dedup_days} 天内不重复。",
+                },
+            },
+            {
+                "component": "VCard",
+                "props": {"class": "mt-3", "variant": "tonal"},
+                "content": [
+                    {"component": "VCardTitle", "props": {"text": "回帖记录"}},
+                    {
+                        "component": "VList",
+                        "props": {"density": "compact"},
+                        "content": rows
+                        or [
+                            {
+                                "component": "VListItem",
+                                "props": {"title": "暂无回帖记录"},
+                            }
+                        ],
+                    },
+                ],
+            },
+        ]
 
     def stop_service(self) -> None:
         """停止插件后台服务并释放资源。"""
         self._running = False
+
+    @staticmethod
+    def _split_lines(raw: str) -> List[str]:
+        """把多行配置拆成去空的列表。
+
+        :param raw: 原始多行文本
+        :return: 非空行列表
+        """
+        return [line.strip() for line in str(raw or "").splitlines() if line.strip()]
+
+    def _recent_replied_tids(self) -> set:
+        """读取去重窗口内已回复过的帖子 tid。
+
+        :return: 需要跳过的 tid 集合
+        """
+        try:
+            history = self.get_data("reply_history") or []
+        except Exception:  # noqa: BLE001 - 读取失败时不做去重，不影响回帖
+            return set()
+        cutoff = datetime.now(pytz.timezone("Asia/Shanghai")) - timedelta(
+            days=self._reply_dedup_days
+        )
+        tids = set()
+        for item in history:
+            if not item.get("success"):
+                continue
+            stamp = str(item.get("date") or "")
+            try:
+                record_date = datetime.strptime(stamp, "%Y-%m-%d")
+            except ValueError:
+                continue
+            if record_date.replace(tzinfo=cutoff.tzinfo) >= cutoff:
+                tids.add(str(item.get("tid")))
+        return tids
+
+    def _today_replied_count(self) -> int:
+        """统计当天已成功回复的帖子数量。
+
+        用于「每日总量封顶」：一次签到成功回复若干帖后，同一天再次触发签到
+        不应继续发帖，避免单日发帖量翻倍。
+
+        :return: 今日成功回复数
+        """
+        try:
+            history = self.get_data("reply_history") or []
+        except Exception:  # noqa: BLE001 - 读取失败时按 0 处理，交由去重兜底
+            return 0
+        today = datetime.now(pytz.timezone("Asia/Shanghai")).strftime("%Y-%m-%d")
+        return sum(
+            1 for item in history if item.get("date") == today and item.get("success")
+        )
+
+    def _reply_options(self) -> Dict[str, Any]:
+        """组装传给签到执行器的回帖配置。
+
+        「每次回帖数量」是**每日总量**：一天内无论触发几次签到，成功回复数
+        都不会超过该值。这里先扣除当天已成功回帖的数量，只把剩余额度交给
+        本次执行，避免手动重跑或补跑导致一天发帖数翻倍。
+
+        :return: 回帖配置字典；未启用时 count 为 0
+        """
+        if not self._reply_enabled or self._reply_count <= 0:
+            return {"count": 0}
+        used_today = self._today_replied_count()
+        remaining = max(0, self._reply_count - used_today)
+        if remaining <= 0:
+            logger.info(
+                f"【98堂签到】今日已回复 {used_today} 个帖子，"
+                f"达到每日上限 {self._reply_count}，本次跳过回帖"
+            )
+            return {"count": 0}
+        return {
+            "count": remaining,
+            "templates": self._split_lines(self._reply_templates),
+            "board_ids": self._split_lines(self._reply_boards),
+            "interval_min": self._reply_interval_min,
+            "interval_max": self._reply_interval_max,
+            "exclude_tids": self._recent_replied_tids(),
+        }
+
+    def _save_reply_records(self, records: List[Dict[str, Any]], now: str) -> None:
+        """把本次回帖明细并入历史记录，按 tid 覆盖同日记录。
+
+        :param records: 回帖明细列表
+        :param now: 本次执行时间，格式 ``%Y-%m-%d %H:%M:%S``
+        """
+        if not records:
+            return
+        day = now.split(" ")[0]
+        try:
+            history = list(self.get_data("reply_history") or [])
+        except Exception:  # noqa: BLE001 - 读取失败时以新记录重建
+            history = []
+        for record in records:
+            entry = {
+                "date": day,
+                "time": now,
+                "tid": str(record.get("tid")),
+                "fid": str(record.get("fid")),
+                "title": str(record.get("title") or "")[:80],
+                "reply": str(record.get("reply") or "")[:120],
+                "message": str(record.get("message") or "")[:120],
+                "success": bool(record.get("success")),
+            }
+            for index, existing in enumerate(history):
+                if existing.get("date") == day and str(existing.get("tid")) == entry["tid"]:
+                    history[index] = entry
+                    break
+            else:
+                history.insert(0, entry)
+        self.save_data("reply_history", history[:300])
 
     def signin(self) -> Tuple[bool, str]:
         """执行一次签到并记录结果。
@@ -559,14 +935,17 @@ class SehuaSignIn(_PluginBase):
                 timeout=self._timeout,
                 log=lambda message: logger.info(f"【98堂签到】{message}"),
                 on_driver=self._remember_driver,
+                reply_options=self._reply_options(),
             )
             success, message = signer.run()
+            reply_records = list(getattr(signer, "reply_records", []) or [])
         finally:
             self._running = False
             self._lock.release()
 
         now = datetime.now(pytz.timezone("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
         logger.info(f"【98堂签到】执行结果：{'成功' if success else '失败'} {message}")
+        self._save_reply_records(reply_records, now)
         self.save_data("status", {"time": now, "success": success, "message": message})
 
         history = list(self.get_data("history") or [])
